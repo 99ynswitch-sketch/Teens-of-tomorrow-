@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teens of Tomorrow — mirror</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #0e1116;
+    color: #e6edf3;
+    min-height: 100vh;
+  }
+  #bar {
+    position: sticky; top: 0; z-index: 50;
+    display: flex; align-items: center; gap: .75rem;
+    padding: .5rem .9rem;
+    background: rgba(14, 17, 22, .92);
+    backdrop-filter: blur(6px);
+    border-bottom: 1px solid #1f2937;
+    font-size: .85rem;
+  }
+  #bar a { color: #7dd3fc; text-decoration: none; }
+  #bar a:hover { text-decoration: underline; }
+  #bar .spacer { flex: 1; }
+  #status { padding: 1.5rem; text-align: center; color: #9ca3af; }
+  #status.error { color: #fca5a5; }
+  #view { display: none; }
+  #view iframe {
+    width: 100%;
+    height: calc(100vh - 41px);
+    border: 0;
+    background: #fff;
+  }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span>Teens of Tomorrow — mirror</span>
+  <span class="spacer"></span>
+  <a id="liveLink" href="https://teensoftomorrowne.org/" target="_blank" rel="noopener">Open live site ↗</a>
+</div>
+<div id="status">Loading…</div>
+<div id="view"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const ORIGIN = "https://teensoftomorrowne.org";
+  const ORIGIN_HOSTS = new Set(["teensoftomorrowne.org", "www.teensoftomorrowne.org"]);
+
+  // Public CORS proxies. If one dies, replace it or add your own
+  // (e.g. a Cloudflare Worker that does fetch(url) and returns with
+  //  Access-Control-Allow-Origin: *).
+  const PROXIES = [
+    (u) => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u),
+    (u) => "https://api.codetabs.com/v1/proxy?quest=" + encodeURIComponent(u),
+    (u) => "https://corsproxy.io/?url=" + encodeURIComponent(u),
+  ];
+
+  const statusEl = document.getElementById("status");
+  const viewEl = document.getElementById("view");
+  const liveLink = document.getElementById("liveLink");
+
+  let abortCtrl = null;
+
+  function isOriginUrl(url) {
+    try {
+      const u = new URL(url, ORIGIN + "/");
+      return ORIGIN_HOSTS.has(u.hostname);
+    } catch { return false; }
+  }
+
+  function absolute(href) {
+    try { return new URL(href, ORIGIN + "/").toString(); } catch { return href; }
+  }
+
+  function routeFromHash() {
+    const h = location.hash.replace(/^#/, "");
+    return h.startsWith("/") ? h : "/";
+  }
+
+  async function fetchHtml(path) {
+    const target = absolute(path);
+    if (abortCtrl) abortCtrl.abort();
+    abortCtrl = new AbortController();
+    const { signal } = abortCtrl;
+
+    let lastErr = null;
+    for (const proxy of PROXIES) {
+      try {
+        const res = await fetch(proxy(target), { signal });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const text = await res.text();
+        if (text && text.length > 50) return text;
+        throw new Error("empty response");
+      } catch (err) {
+        if (err.name === "AbortError") throw err;
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error("all proxies failed");
+  }
+
+  function rewriteDoc(html, pagePath) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const base = absolute(pagePath);
+
+    // Kill anything that would redirect away or break relative resolution
+    doc.querySelectorAll("base, meta[http-equiv='refresh']").forEach((el) => el.remove());
+
+    const urlAttrs = [
+      ["a", "href"],
+      ["img", "src"], ["img", "data-src"], ["img", "data-lazy-src"],
+      ["script", "src"],
+      ["link", "href"],
+      ["source", "src"],
+      ["video", "src"], ["video", "poster"],
+      ["audio", "src"],
+      ["iframe", "src"],
+    ];
+
+    for (const [tag, attr] of urlAttrs) {
+      doc.querySelectorAll(tag).forEach((el) => {
+        const val = el.getAttribute(attr);
+        if (!val) return;
+        if (/^(mailto:|tel:|javascript:|data:|#)/i.test(val)) return;
+
+        let abs;
+        try { abs = new URL(val, base).toString(); } catch { return; }
+
+        if (tag === "a" && isOriginUrl(abs)) {
+          const u = new URL(abs);
+          el.setAttribute("href", "#" + u.pathname + u.search);
+          el.setAttribute("data-mirror-link", "1");
+        } else {
+          el.setAttribute(attr, abs);
+        }
+      });
+    }
+
+    // srcset on img/source
+    doc.querySelectorAll("img[srcset], source[srcset]").forEach((el) => {
+      const v = el.getAttribute("srcset");
+      if (!v) return;
+      const out = v.split(",").map((part) => {
+        const bits = part.trim().split(/\s+/);
+        if (!bits[0]) return part;
+        try { bits[0] = new URL(bits[0], base).toString(); } catch {}
+        return bits.join(" ");
+      }).join(", ");
+      el.setAttribute("srcset", out);
+    });
+
+    // inline style url(...)
+    doc.querySelectorAll("[style]").forEach((el) => {
+      const s = el.getAttribute("style");
+      if (!s || !s.includes("url(")) return;
+      const out = s.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (m, q, raw) => {
+        if (/^(data:|#)/i.test(raw)) return m;
+        try { return `url(${q}${new URL(raw, base).toString()}${q})`; } catch { return m; }
+      });
+      el.setAttribute("style", out);
+    });
+
+    return doc;
+  }
+
+  const seenStyleHrefs = new Set();
+
+  function mount(doc, pagePath) {
+    const base = absolute(pagePath);
+
+    // Clear previously injected head nodes
+    document.querySelectorAll("[data-mirror-head='1']").forEach((n) => n.remove());
+
+    // Carry over head styles/scripts/meta from the fetched page
+    for (const node of Array.from(doc.head.children)) {
+      const tag = node.tagName.toLowerCase();
+      if (!["link", "style", "script", "meta"].includes(tag)) continue;
+      if (tag === "meta" && node.hasAttribute("charset")) continue;
+
+      if (tag === "link") {
+        const href = node.getAttribute("href");
+        if (!href) continue;
+        const abs = new URL(href, base).toString();
+        if (seenStyleHrefs.has(abs)) continue;
+        seenStyleHrefs.add(abs);
+        const clone = node.cloneNode(true);
+        clone.setAttribute("href", abs);
+        clone.setAttribute("data-mirror-head", "1");
+        document.head.appendChild(clone);
+      } else if (tag === "script") {
+        const clone = document.createElement("script");
+        for (const a of node.attributes) {
+          if (a.name === "src") clone.src = new URL(a.value, base).toString();
+          else clone.setAttribute(a.name, a.value);
+        }
+        if (!node.src && node.textContent) clone.textContent = node.textContent;
+        clone.setAttribute("data-mirror-head", "1");
+        document.head.appendChild(clone);
+      } else {
+        const clone = node.cloneNode(true);
+        clone.setAttribute("data-mirror-head", "1");
+        document.head.appendChild(clone);
+      }
+    }
+
+    // Body: strip scripts, inject HTML, then re-add scripts so they run
+    const body = doc.body;
+    const scripts = Array.from(body.querySelectorAll("script"));
+    scripts.forEach((s) => s.remove());
+
+    viewEl.innerHTML = body.innerHTML;
+    viewEl.style.display = "block";
+
+    for (const s of scripts) {
+      const el = document.createElement("script");
+      for (const a of s.attributes) {
+        if (a.name === "src") el.src = new URL(a.value, base).toString();
+        else el.setAttribute(a.name, a.value);
+      }
+      if (!s.src && s.textContent) el.textContent = s.textContent;
+      viewEl.appendChild(el);
+    }
+
+    // Intercept internal links
+    viewEl.querySelectorAll("a[data-mirror-link='1']").forEach((a) => {
+      a.addEventListener("click", (e) => {
+        const href = a.getAttribute("href");
+        if (href && href.startsWith("#/")) {
+          e.preventDefault();
+          location.hash = href;
+        }
+      });
+    });
+  }
+
+  function showStatus(msg, isError = false) {
+    statusEl.textContent = msg;
+    statusEl.classList.toggle("error", isError);
+    statusEl.style.display = "block";
+    viewEl.style.display = "none";
+  }
+
+  function showFallbackFrame(path) {
+    const url = absolute(path);
+    viewEl.innerHTML = "";
+    const iframe = document.createElement("iframe");
+    iframe.src = url;
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.setAttribute("sandbox", "allow-scripts allow-same-origin allow-popups allow-forms");
+    viewEl.appendChild(iframe);
+    viewEl.style.display = "block";
+    statusEl.style.display = "none";
+    liveLink.href = url;
+  }
+
+  async function render() {
+    const path = routeFromHash();
+    liveLink.href = absolute(path);
+    showStatus("Loading " + path + " …");
+    try {
+      const html = await fetchHtml(path);
+      const doc = rewriteDoc(html, path);
+      mount(doc, path);
+      statusEl.style.display = "none";
+    } catch (err) {
+      console.warn("mirror fetch failed:", err);
+      showFallbackFrame(path);
+    }
+  }
+
+  window.addEventListener("hashchange", render);
+  render();
+})();
+</script>
+</body>
+</html>
